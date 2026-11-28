@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>スマホVR サンドボックス</title>
+<style>
+:root{--bg:#0b1020;--fg:#e8ecff;--ac:#5eead4;--card:#151c33;color-scheme:dark;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:light){:root:not([data-theme="dark"]){--bg:#eef1ff;--fg:#10152b;--ac:#0f766e;--card:#fff;color-scheme:light}}
+:root[data-theme="dark"]{--bg:#0b1020;--fg:#e8ecff;--ac:#5eead4;--card:#151c33}
+html,body{margin:0;height:100%;background:#000;color:var(--fg);font-family:system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif}
+canvas{display:block;width:100%;height:100%;touch-action:none}
+#ui{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--bg);overflow:auto}
+.card{max-width:460px;background:var(--card);border-radius:16px;padding:20px}
+h1{font-size:20px;margin:0 0 8px}p,li{font-size:14px;line-height:1.6}ul{padding-left:20px;margin:8px 0}
+label{display:block;font-size:13px;margin-top:12px}input[type=range]{width:100%}
+button{margin-top:16px;width:100%;padding:14px;border:0;border-radius:12px;background:var(--ac);color:#06201c;font-size:16px;font-weight:700}
+#err{color:#fb7185;font-size:13px;margin-top:8px}
+</style>
+</head>
+<body>
+<video id="v" playsinline muted autoplay style="position:fixed;width:1px;height:1px;opacity:0;pointer-events:none"></video>
+<canvas id="c"></canvas>
+<div id="ui"><div class="card">
+<h1>スマホVR サンドボックス</h1>
+<p>起動すると背面カメラの映像が目の前に表示されます。右側のホットバーを手で選び、空間に線を描いたり物を置いたりできます。</p>
+<ul>
+<li>手を開く: カーソル移動(指先=手の一番上)</li>
+<li>グー(握る): 決定 / 描画 / 設置</li>
+<li>ホットバーの上に0.8秒とどめても選択できます</li>
+<li>PCやVRなしで試す時は、マウスやタップで代用できます</li>
+</ul>
+<label><input type="checkbox" id="vr" checked> VRモード(左右分割の立体視)</label>
+<label>瞳孔間距離: <b id="ipdv">63</b> mm<input id="ipd" type="range" min="50" max="75" value="63"></label>
+<button id="go">スタート</button>
+<div id="err"></div>
+</div></div>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+<script>
+const $=id=>document.getElementById(id);
+$('ipd').oninput=e=>$('ipdv').textContent=e.target.value;
+$('go').onclick=async()=>{
+  let msg='';
+  try{if(DeviceOrientationEvent.requestPermission)await DeviceOrientationEvent.requestPermission();}catch(e){}
+  try{
+    const s=await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'},width:{ideal:640},height:{ideal:480}},audio:false});
+    $('v').srcObject=s;await $('v').play();
+  }catch(e){msg='カメラを起動できませんでした(許可を確認してください)。';}
+  try{if(document.documentElement.requestFullscreen)await document.documentElement.requestFullscreen();screen.orientation.lock('landscape').catch(()=>{});}catch(e){}
+  $('ui').style.display='none';
+  start(parseFloat($('ipd').value)/1000,$('vr').checked,msg);
+};
+
+function start(IPD,VR,msg){
+  const canvas=$('c'),video=$('v'),hasVideo=!!video.srcObject;
+  const renderer=new THREE.WebGLRenderer({canvas,antialias:true});
+  renderer.setPixelRatio(Math.min(devicePixelRatio,2));renderer.autoClear=false;
+  const scene=new THREE.Scene(),cam=new THREE.PerspectiveCamera(75,1,0.05,50);
+  const eyes=[cam.clone(),cam.clone()];
+  scene.background=hasVideo?new THREE.VideoTexture(video):new THREE.Color(0x0b1020);
+  scene.add(new THREE.HemisphereLight(0xffffff,0x445577,1.2));
+  const dl=new THREE.DirectionalLight(0xffffff,.8);dl.position.set(1,2,1);scene.add(dl);
+  const grid=new THREE.GridHelper(12,24,0x5eead4,0x2a3a66);grid.position.y=-1.3;grid.material.transparent=true;grid.material.opacity=.35;scene.add(grid);
+
+  // ---- ホットバー ----
+  const tools=[['✏️','ペン'],['🧊','キューブ'],['⚪','球'],['🔺','コーン'],['🎨','色'],['🗑️','消去']];
+  const colors=[0x5eead4,0xf472b6,0xfacc15,0x60a5fa,0xa78bfa,0xffffff];
+  let sel=0,col=0,hover=-1,dwell=0;
+  const HX0=.64,HX1=.94,HY=.84,SLOT=HY*2/6;
+  const hc=document.createElement('canvas');hc.width=160;hc.height=640;const hx=hc.getContext('2d'),htex=new THREE.CanvasTexture(hc);
+  const bar=new THREE.Mesh(new THREE.PlaneGeometry(1,1),new THREE.MeshBasicMaterial({map:htex,transparent:true,depthTest:false}));
+  bar.renderOrder=20;scene.add(bar);
+  function drawBar(){
+    hx.clearRect(0,0,160,640);
+    tools.forEach((t,i)=>{
+      const y=i*106+4;
+      hx.fillStyle=i===sel?'rgba(94,234,212,.85)':'rgba(10,16,32,.7)';hx.fillRect(6,y,148,98);
+      if(i===hover&&dwell>0){hx.fillStyle='rgba(255,255,255,.55)';hx.fillRect(6,y+90,148*dwell,8);}
+      hx.font='46px sans-serif';hx.textAlign='center';hx.fillStyle='#fff';hx.fillText(t[0],80,y+52);
+      hx.font='bold 17px sans-serif';hx.fillStyle=i===sel?'#06201c':'#e8ecff';hx.fillText(t[1],80,y+82);
+    });
+    hx.fillStyle='#'+colors[col].toString(16).padStart(6,'0');hx.fillRect(110,4+4*106+8,34,12);
+    htex.needsUpdate=true;
+  }
+  drawBar();
+  // ---- カーソル ----
+  const cur=new THREE.Mesh(new THREE.RingGeometry(.012,.02,24),new THREE.MeshBasicMaterial({color:0xffffff,depthTest:false,side:2}));
+  cur.renderOrder=30;scene.add(cur);cur.visible=false;
+  // ---- 線(インスタンス球)と設置物 ----
+  const MAXP=5000;
+  const pts=new THREE.InstancedMesh(new THREE.SphereGeometry(.008,8,6),new THREE.MeshStandardMaterial({roughness:.4}),MAXP);
+  pts.count=0;pts.instanceMatrix.setUsage(THREE.DynamicDrawUsage);scene.add(pts);
+  const placed=[];let lastP=null;const m4=new THREE.Matrix4(),cc=new THREE.Color();
+  function addPoint(p){
+    if(lastP&&lastP.distanceTo(p)<.012)return;
+    if(pts.count>=MAXP)return;
+    m4.makeTranslation(p.x,p.y,p.z);pts.setMatrixAt(pts.count,m4);pts.setColorAt(pts.count,cc.setHex(colors[col]));
+    pts.count++;pts.instanceMatrix.needsUpdate=true;pts.instanceColor.needsUpdate=true;lastP=p.clone();
+  }
+  function place(p){
+    const g=[null,new THREE.BoxGeometry(.12,.12,.12),new THREE.SphereGeometry(.07,20,14),new THREE.ConeGeometry(.07,.14,4)][sel];
+    if(!g)return;
+    const m=new THREE.Mesh(g,new THREE.MeshStandardMaterial({color:colors[col],roughness:.35}));
+    m.position.copy(p);m.rotation.y=Math.random()*3;m.scale.setScalar(.01);m.userData.g=true;scene.add(m);placed.push(m);
+  }
+  function clearAll(){pts.count=0;placed.forEach(m=>scene.remove(m));placed.length=0;}
+
+  // ---- 視点(ジャイロ / ドラッグ) ----
+  let ori=null,yaw=0,pitch=0;
+  addEventListener('deviceorientation',e=>{if(e.alpha!=null)ori=e;});
+  const zee=new THREE.Vector3(0,0,1),eu=new THREE.Euler(),q0=new THREE.Quaternion(),q1=new THREE.Quaternion(-Math.SQRT1_2,0,0,Math.SQRT1_2);
+  function applyOri(){
+    if(ori){const D=Math.PI/180,so=(screen.orientation&&screen.orientation.angle||window.orientation||0)*D;
+      eu.set(ori.beta*D,ori.alpha*D,-ori.gamma*D,'YXZ');cam.quaternion.setFromEuler(eu).multiply(q1).multiply(q0.setFromAxisAngle(zee,-so));
+    }else cam.quaternion.setFromEuler(new THREE.Euler(pitch,yaw,0,'YXZ'));
+  }
+  // ---- マウス/タップ代用 ----
+  let ptr=null,ptrDown=false,ptrT=0;
+  function toNdc(e){const W=innerWidth,w=VR?W/2:W;const x=VR?(e.clientX%w):e.clientX;return[x/w*2-1,-(e.clientY/innerHeight)*2+1];}
+  canvas.addEventListener('pointerdown',e=>{ptr=toNdc(e);ptrDown=true;ptrT=performance.now();});
+  addEventListener('pointerup',()=>{ptrDown=false;});
+  addEventListener('pointermove',e=>{if(e.buttons||e.pointerType==='mouse'){ptr=toNdc(e);ptrT=performance.now();}});
+
+  // ---- 手検出(肌色セグメンテーション) ----
+  const GW=80,GH=60,mc=document.createElement('canvas');mc.width=GW;mc.height=GH;
+  const mx=mc.getContext('2d',{willReadFrequently:true});
+  let hand=null,openRef=0,fist=false,fistN=0;
+  function detect(){
+    if(!hasVideo||video.readyState<2){hand=null;return;}
+    mx.drawImage(video,0,0,GW,GH);const d=mx.getImageData(0,0,GW,GH).data,mask=new Uint8Array(GW*GH);
+    for(let i=0;i<GW*GH;i++){const r=d[i*4],g=d[i*4+1],b=d[i*4+2];
+      const cb=128-.169*r-.331*g+.5*b,cr=128+.5*r-.419*g-.081*b;
+      mask[i]=(cb>77&&cb<127&&cr>133&&cr<173&&r>60)?1:0;}
+    // 最大の連結成分
+    const seen=new Uint8Array(GW*GH);let best=null;
+    for(let s=0;s<GW*GH;s++){
+      if(!mask[s]||seen[s])continue;
+      const st=[s];seen[s]=1;let n=0,sx=0,top=GH,topx=0;
+      while(st.length){const p=st.pop(),x=p%GW,y=(p/GW)|0;n++;sx+=x;
+        if(y<top||(y===top&&x<topx)){top=y;topx=x;}
+        for(const q of[p-1,p+1,p-GW,p+GW]){if(q<0||q>=GW*GH||seen[q]||!mask[q])continue;
+          if((q===p-1&&x===0)||(q===p+1&&x===GW-1))continue;seen[q]=1;st.push(q);}}
+      if(!best||n>best.n)best={n,cx:sx/n,tx:topx,ty:top};
+    }
+    if(!best||best.n<45){hand=null;fistN=0;fist=false;return;}
+    openRef=Math.max(best.n,openRef*.995);
+    const f=best.n<openRef*.62;fistN=f?Math.min(fistN+1,5):Math.max(fistN-1,0);
+    fist=fistN>=3?true:(fistN===0?false:fist);
+    hand={x:((best.tx+best.cx)/2/GW)*2-1,y:-((best.ty+3)/GH)*2+1};
+  }
+
+  // ---- メインループ ----
+  let cx=0,cy=0,prevAct=false,last=performance.now();
+  const D0=1.0,fwd=new THREE.Vector3(),right=new THREE.Vector3(),up=new THREE.Vector3(),v3=new THREE.Vector3(),p3=new THREE.Vector3();
+  function frame(t){
+    const dt=Math.min((t-last)/1000,.05);last=t;
+    const W=renderer.domElement.width,H=renderer.domElement.height,vw=VR?Math.floor(W/2):W;
+    cam.aspect=vw/H;cam.updateProjectionMatrix();applyOri();cam.updateMatrixWorld();detect();
+    // 入力の決定(マウス優先)
+    let nx=null,ny=0,act=false;
+    if(ptr&&t-ptrT<2500){nx=ptr[0];ny=ptr[1];act=ptrDown;}else if(hand){nx=hand.x;ny=hand.y;act=fist;}
+    if(nx!==null){cx+=(nx-cx)*.45;cy+=(ny-cy)*.45;}
+    cur.visible=nx!==null;
+    // ホットバー判定
+    let h=-1;
+    if(nx!==null&&cx>HX0&&cx<HX1&&cy<HY&&cy>-HY)h=Math.min(5,Math.floor((HY-cy)/SLOT));
+    if(h!==hover){hover=h;dwell=0;}
+    if(h>=0){dwell+=dt/.8;if((act&&!prevAct)||dwell>=1){
+      if(h===4)col=(col+1)%colors.length;else if(h===5)clearAll();else sel=h;dwell=h>=0?-.6:0;}}
+    if(dwell<0)dwell=Math.min(0,dwell+dt);
+    drawBar();
+    // 3Dカーソル位置
+    v3.set(cx,cy,.5).unproject(cam).sub(cam.position).normalize();
+    p3.copy(cam.position).addScaledVector(v3,D0);
+    cur.position.copy(p3);cur.quaternion.copy(cam.quaternion);
+    cur.material.color.setHex(act?0xff5577:0xffffff);cur.scale.setScalar(act?1.5:1);
+    if(nx!==null&&h<0){
+      if(act&&sel===0)addPoint(p3.clone());
+      else if(act&&!prevAct&&sel>=1&&sel<=3)place(p3);
+      if(!act)lastP=null;
+    }else lastP=null;
+    prevAct=act;
+    placed.forEach(m=>{if(m.scale.x<1)m.scale.addScalar(dt*3);if(m.scale.x>1)m.scale.setScalar(1);});
+    // ホットバーを視界の右側に固定
+    fwd.set(0,0,-1).applyQuaternion(cam.quaternion);right.set(1,0,0).applyQuaternion(cam.quaternion);up.set(0,1,0).applyQuaternion(cam.quaternion);
+    const hh=Math.tan(cam.fov*Math.PI/360)*.95,hw=hh*cam.aspect,xc=(HX0+HX1)/2,xs=(HX1-HX0)/2;
+    bar.scale.set(xs*2*hw,HY*2*hh,1);bar.quaternion.copy(cam.quaternion);
+    bar.position.copy(cam.position).addScaledVector(fwd,.95).addScaledVector(right,xc*hw).addScaledVector(up,0);
+    // 描画(左右の目)
+    const views=VR?[[eyes[0],-1,0],[eyes[1],1,vw]]:[[cam,0,0]];
+    views.forEach(([e,s,x0])=>{
+      if(e!==cam){e.quaternion.copy(cam.quaternion);e.position.copy(cam.position).addScaledVector(right,s*IPD/2);e.aspect=cam.aspect;e.fov=cam.fov;e.updateProjectionMatrix();e.updateMatrixWorld();}
+      renderer.setViewport(x0,0,vw,H);renderer.setScissor(x0,0,vw,H);renderer.setScissorTest(true);renderer.clear();renderer.render(scene,e);
+    });
+    requestAnimationFrame(frame);
+  }
+  renderer.setSize(innerWidth,innerHeight,false);
+  addEventListener('resize',()=>renderer.setSize(innerWidth,innerHeight,false));
+  if(msg){const d=document.createElement('div');d.textContent=msg;d.style.cssText='position:fixed;left:8px;top:8px;color:#fb7185;font-size:13px;background:#000a;padding:6px 10px;border-radius:8px';document.body.appendChild(d);}
+  requestAnimationFrame(frame);
+}
+</script>
+</body>
+</html>
